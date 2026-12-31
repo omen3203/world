@@ -1,0 +1,547 @@
+"""Берёт новости с мировых сайтов (RSS), переводит на русский и публикует с фото. Плюс песни из открытых Telegram-каналов.
+Команды: check (показать, ничего не публикуя), pick (выбрать пост), send (опубликовать), id (узнать номер чата)."""
+import email.utils, urllib.parse
+import datetime as dt, html, json, os, random, re, sys, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from zoneinfo import ZoneInfo
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+P = lambda n: os.path.join(HERE, n)
+A, B = "\x01", "\x02"  # границы ссылки, ведущей в Telegram
+ALIEN = "\x03"  # метка: ссылка ведёт не на сам канал, а на чужой канал, бота или сайт
+
+
+def load(name, default=None):
+    if not os.path.exists(P(name)):
+        return default
+    with open(P(name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save(name, data):
+    with open(P(name) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(P(name) + ".tmp", P(name))
+
+
+# ---------- чтение канала ----------
+class TextOf(HTMLParser):
+    """Текст первого блока js-message_text."""
+    def __init__(self, ch):
+        super().__init__()
+        self.own = re.compile(r"(https?://)?(t|telegram)\.me/(s/)?" + re.escape(ch) + r"(/|\?|$)", re.I)
+        self.out, self.depth, self.done, self.tg = [], 0, False, []
+
+    def handle_starttag(self, tag, at):
+        at = dict(at)
+        if self.done:
+            return
+        if not self.depth:
+            if tag == "div" and "js-message_text" in (at.get("class") or "").split():
+                self.depth = 1
+            return
+        if tag == "div":
+            self.depth += 1
+        elif tag == "br":
+            self.out.append("\n")
+        elif tag == "a":
+            h = at.get("href") or ""
+            t = bool(re.match(r"(https?://)?(t\.me|telegram\.me)/|tg://", h))
+            self.tg.append(t)
+            if h and not h.startswith("?") and not self.own.match(h):
+                self.out.append(ALIEN)
+            if t:
+                self.out.append(A)
+
+    def handle_endtag(self, tag):
+        if not self.depth or self.done:
+            return
+        if tag == "a" and self.tg and self.tg.pop():
+            self.out.append(B)
+        if tag == "div":
+            self.depth -= 1
+            self.done = not self.depth
+
+    def handle_data(self, d):
+        if self.depth and not self.done:
+            self.out.append(d)
+
+
+key = lambda x: " ".join(re.findall(r"\w+", x.lower()))
+
+
+def parse(page):
+    posts = []
+    title = re.search(r'<meta property="og:title" content="([^"]*)"', page)
+    title = html.unescape(title.group(1)) if title else ""
+    for b in re.split(r'<div class="tgme_widget_message_wrap', page)[1:]:
+        m = re.search(r'data-post="([^"/]+)/(\d+)"', b)
+        when = re.search(r'<time datetime="([^"]+)"', b)
+        if not m or not when or "service_message" in b.split(">", 3)[2]:
+            continue
+        t = TextOf(m.group(1))
+        t.feed(b)
+        posts.append({
+            "id": int(m.group(2)), "title": title, "raw": "".join(t.out).strip(),
+            "time": when.group(1), "button": "inline_button" in b,
+            "photos": [html.unescape(u) for u in re.findall(r"tgme_widget_message_photo_wrap[^>]*background-image:url\('([^']+)'\)", b)],
+            "video": bool(re.search(r"<video|message_video_player|message_roundvideo", b)),
+            "videos": list(dict.fromkeys(html.unescape(u) for u in re.findall(r'<video[^>]*\ssrc="([^"]+)"', b))),
+            "audio": bool(re.search(r"document_icon[^\"]*audio", b)),
+            "other": bool(re.search(r"message_poll|sticker_wrap|document_wrap|message_location", b)),
+        })
+    # строки, которые канал ставит почти в каждый пост, — это его подпись или реклама
+    seen = {}
+    for p in posts:
+        for k in {key(x) for x in p["raw"].split("\n")}:
+            seen[k] = seen.get(k, 0) + 1
+    footer = {k for k, n in seen.items() if k and n >= 3}
+    for p in posts:
+        p["raw"] = "\n".join(x for x in p["raw"].split("\n") if key(x) not in footer).strip()
+        p["ad"] = ALIEN in p["raw"] or p["button"]
+        p["raw"] = p["raw"].replace(ALIEN, "")
+    return sorted(posts, key=lambda p: p["id"])
+
+
+def fetch(ch):
+    r = urllib.request.Request(f"https://t.me/s/{ch}", headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(r, timeout=30) as f:
+        return parse(f.read().decode("utf-8", "replace"))
+
+
+def posted(ch, i):
+    """Когда вышел пост с таким номером в открытом канале. None, если такого поста нет."""
+    r = urllib.request.Request(f"https://t.me/{ch}/{i}?embed=1&mode=tme", headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(r, timeout=30) as f:
+        s = f.read().decode("utf-8", "replace")
+    t = re.findall(r'datetime="([^"]+)"', s)
+    return t[-1] if t and "tgme_widget_message_error" not in s else None
+
+
+def songs(ch, start, st, hours, now):
+    """Одна самая свежая песня, которой ещё не было. Старое не берём никогда."""
+    last = max(st["last"].get(ch, start), start)
+    wait = st.setdefault("wait", {}).get(ch, [])  # новые, но ещё не опубликованные: [номер, время]
+    with ThreadPoolExecutor(10) as pool:
+        for a in range(last + 1, last + 151, 25):  # проверяем по 25 номеров сразу
+            block = range(a, a + 25)
+            hit = [[i, t] for i, t in zip(block, pool.map(lambda i: posted(ch, i), block)) if t]
+            if not hit:
+                break
+            wait += hit
+            last = hit[-1][0]
+    st["last"][ch] = last
+    st.get("used", {}).pop(ch, None)
+    wait = [w for w in wait if now - dt.datetime.fromisoformat(w[1]) <= dt.timedelta(hours=hours)]
+    out = [wait.pop()[0]] if wait else []
+    st["wait"][ch] = wait
+    return out
+
+
+# ---------- сайты (RSS) и перевод ----------
+def get(u, timeout=30):
+    with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=timeout) as f:
+        return f.read().decode("utf-8", "replace")
+
+
+def untag(x):
+    x = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", x or "", flags=re.S)
+    x = html.unescape(re.sub(r"<[^>]+>", " ", html.unescape(x)))
+    return re.sub(r"\s+", " ", x).strip()
+
+
+def feed(u):
+    out = []
+    for it in re.findall(r"<item[\s>].*?</item>", get(u), re.S):
+        g = lambda t: (re.search(rf"<{t}[^>]*>(.*?)</{t}>", it, re.S) or [None, ""])[1]
+        img = re.search(r'<(?:media:content|media:thumbnail|enclosure)[^>]*url="([^"]+)"', it)
+        try:
+            when = email.utils.parsedate_to_datetime(untag(g("pubDate")))
+        except Exception:
+            continue
+        out.append({"link": untag(g("link")) or untag(g("guid")), "title": untag(g("title")), "desc": untag(g("description")),
+                    "img": html.unescape(img.group(1)) if img else "", "time": when})
+    return out
+
+
+def og_image(link):
+    try:
+        m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', get(link, 20)) or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', get(link, 20))
+        return html.unescape(m.group(1)) if m else ""
+    except Exception:
+        return ""
+
+
+def translate(text, to="ru"):
+    parts, out = re.split(r"(?<=[.!?])\s+", text), []
+    chunk = ""
+    for p in parts + [None]:
+        if p is None or len(chunk) + len(p) > 1500:
+            if chunk:
+                r = json.loads(get("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + to + "&dt=t&q=" + urllib.parse.quote(chunk), 30))
+                out.append("".join(x[0] for x in r[0] if x[0]))
+            chunk = ""
+        if p:
+            chunk += (" " if chunk else "") + p
+    return " ".join(out).strip()
+
+
+def world_news(st, cfg, now):
+    """Одна свежая новость с сайтов, по очереди с разных сайтов."""
+    sites = cfg.get("сайты") or {}
+    names = list(sites)
+    seen = st.setdefault("ссылки", [])
+    start = st.get("сайт_по_очереди", 0)
+    for k in range(len(names)):
+        name = names[(start + k) % len(names)]
+        try:
+            items = feed(sites[name])
+        except Exception as e:
+            print(f"{name}: не открылся ({type(e).__name__})")
+            continue
+        for it in sorted(items, key=lambda x: x["time"], reverse=True):
+            if it["link"] in seen or now - it["time"] > dt.timedelta(hours=cfg["новости_не_старше_часов"]):
+                continue
+            if any(low(w) in low(it["title"] + " " + it["desc"]) for w in cfg["пропускать_посты_со_словами"]):
+                continue
+            img = it["img"] or og_image(it["link"])
+            if not img:
+                continue
+            desc = cut(re.sub(r"\s*(\[…\]|\[\.\.\.\]|…|\.\.\.)\s*$", "", it["desc"]), 600) if it["desc"] != it["title"] else ""
+            if desc and not desc.endswith((".", "!", "?", "\"", "»")):  # не обрываем на полуслове
+                k = max(desc.rfind(". "), desc.rfind("! "), desc.rfind("? "))
+                desc = desc[: k + 1] if k > 0 else ""
+            try:
+                title, body = translate(it["title"]), translate(desc) if desc else ""
+            except Exception as e:
+                print("перевод не удался:", type(e).__name__)
+                return None
+            st["ссылки"] = (seen + [it["link"]])[-500:]
+            st["сайт_по_очереди"] = (start + k + 1) % len(names)
+            return {"channel": name, "kind": "новости", "text": ("📰 " + title + ("\n\n" + body if body else "")).strip(),
+                    "id": it["link"], "photos": [img], "videos": [], "audio": False}
+        print(f"{name}: свежего нет")
+    return None
+
+
+# ---------- чистка ----------
+TAG = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/\S+|(?<![\w.])@\w{4,}", re.I)
+SITE = re.compile(r"https?://\S+|\bwww\.\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|info|ua|ru|news|media|tv|io|me)\b(?:/\S*)?", re.I)
+HASH = re.compile(r"(?<!\w)#\w+")
+SOCIAL = re.compile(r"\b(?:google|youtube|threads|facebook|instagram|tiktok|viber|whatsapp|twitter|telegram|x)\b", re.I)
+low = lambda s: s.lower().replace("ё", "е")
+
+
+def clean(raw, title, cfg):
+    cutlines = [low(x) for x in cfg["вырезать_строки_со_словами"]]
+    names = [n for n in {title, title.split("|")[0].strip(), title.split("/")[0].strip(), re.split(r"\s[-–—:]\s|[.:,]", title)[0].strip()} if len(n) >= 4]
+    lines = raw.replace("\xa0", " ").split("\n")
+    out = []
+    for i, ln in enumerate(lines):
+        plain = ln.replace(A, "").replace(B, "").strip()
+        tagged = A in ln or TAG.search(ln)
+        if len(plain) <= 90 and any(w in low(plain) for w in cutlines):
+            continue
+        if len(plain) <= 120 and len(SOCIAL.findall(plain)) >= 2:  # «Google | X | YouTube»
+            continue
+        if tagged:
+            rest = TAG.sub("", re.sub(f"{A}[^{B}]*{B}", "", ln))
+            # строка состоит в основном из ссылок на каналы
+            if len(re.findall(r"\w", rest)) < 12 and (i > 0 or len(lines) == 1):
+                continue
+            ln = re.sub(f"{A}([^{B}]*){B}", lambda m: "" if any(low(n) in low(m.group(1)) for n in names) else m.group(1), ln)
+        ln = TAG.sub("", ln.replace(A, "").replace(B, ""))
+        ln = HASH.sub("", ln)
+        if SITE.search(ln):  # ссылки на сайты тоже выдают источник
+            ln = SITE.sub("", ln)
+            if len(re.findall(r"\w", ln)) < 25 and i > 0:
+                continue
+        for n in names + cfg["вырезать_фразы"]:
+            ln = re.sub(r"(?<!\w)" + re.escape(n) + r"(?!\w)", "", ln, flags=re.I)
+        ln = re.sub(r"[ \t]{2,}", " ", ln).strip(" \t|•·—–-" if tagged else " \t")
+        if plain and not re.search(r"\w", ln) and (tagged or HASH.search(plain)):
+            continue
+        out.append(ln)
+    s = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    while s and not re.search(r"\w", s.split("\n")[-1]):  # хвост из одних значков
+        s = "\n".join(s.split("\n")[:-1]).strip()
+    return s
+
+
+def cut(s, n):
+    if len(s.encode("utf-16-le")) // 2 <= n:
+        return s
+    s = s[: n - 60]
+    k = max(s.rfind(". "), s.rfind("\n"), s.rfind("! "), s.rfind("? "))
+    return (s[: k + 1] if k > n // 3 else s).strip()
+
+
+words = lambda s: set(re.findall(r"\w{4,}", low(s)))
+
+
+def same(a, b):
+    a, b = words(a), set(b)
+    return len(a) > 4 and len(b) > 4 and len(a & b) / min(len(a), len(b)) > 0.6
+
+
+def suitable(p, kind, st, cfg, now):
+    text = clean(p["raw"], p["title"], cfg)
+    if p["ad"]:
+        return None, "реклама"
+    if any(low(w) in low(p["raw"]) for w in cfg["пропускать_посты_со_словами"]):
+        return None, "реклама"
+    if p["video"] and not p["videos"]:
+        return None, "видео слишком большое"
+    if p["other"] or p["audio"]:
+        return None, "не новость"
+    if now - dt.datetime.fromisoformat(p["time"]) > dt.timedelta(hours=cfg["новости_не_старше_часов"]):
+        return None, "старая"
+    if len(text) < (10 if p["videos"] or p["photos"] else 40):
+        return None, "мало текста"
+    if any(same(text, o) for o in st["recent"]):
+        return None, "уже было"
+    return text, ""
+
+
+# ---------- выбор поста ----------
+def pick(force=False):
+    cfg, now = load("config.json"), dt.datetime.now(dt.timezone.utc)
+    here = now.astimezone(ZoneInfo(cfg["часовой_пояс"]))
+    st = load("state.json") or {"last": {}, "recent": [], "day": "", "count": 0}
+    if os.path.exists(P("pending.json")):
+        os.remove(P("pending.json"))
+    if st["day"] != str(here.date()):
+        st["day"], st["count"] = str(here.date()), 0
+    a, b = cfg["тихие_часы"] or (0, 0)
+    quiet = a <= here.hour < b if a <= b else here.hour >= a or here.hour < b
+    stop = "тихие часы" if quiet and not force else "дневной лимит" if st["count"] >= cfg["максимум_постов_в_день"] else ""
+
+    queue = []
+    turn = st.get("сейчас", "новости") if cfg.get("по_очереди") else "всё"  # новость, потом песня, потом новость...
+    m = cfg.get("доброе_утро") or {}
+    if m.get("включено") and st.get("утро") != str(here.date()) and m["с_часа"] <= here.hour < m["до_часа"]:
+        n = here.timetuple().tm_yday
+        days = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+        months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+        text = (f"☀️ Доброе утро!\nСегодня {days[here.weekday()]}, {here.day} {months[here.month - 1]}.\n\n"
+                + m["пожелания"][n % len(m["пожелания"])])
+        queue.append({"kind": "утро", "text": text, "photo": f"https://picsum.photos/id/{m['фото'][n % len(m['фото'])]}/1280/853"})
+        st["утро"] = str(here.date())
+    for kind in ("новости",):
+        for ch in [c.strip().lstrip("@").split("/")[-1].lower() for c in cfg.get(kind, [])]:
+            first = ch not in st["last"]
+            try:
+                posts = fetch(ch)
+            except Exception as e:
+                print(f"{ch}: не открылся ({type(e).__name__})")
+                continue
+            if not posts:
+                print(f"{ch}: постов не видно, канал закрытый или адрес неверный")
+                continue
+            if first:  # старое не публикуем
+                st["last"][ch] = posts[-1]["id"]
+                print(f"{ch}: запомнил, жду новых постов")
+                if not force:
+                    continue
+            if stop or st["count"] >= cfg["максимум_постов_в_день"]:
+                continue
+            new = posts if first else [p for p in posts if p["id"] > st["last"][ch]]
+            for p in reversed(new):  # самый свежий подходящий, один с канала
+                text, why = suitable(p, kind, st, cfg, now)
+                if text is None:
+                    continue
+                queue.append({"channel": ch, "kind": kind, "text": text, **{x: p[x] for x in ("id", "photos", "videos", "audio")}})
+                st["last"][ch] = max(st["last"][ch], p["id"])
+                st["count"] += 1
+                if kind == "новости":
+                    st["recent"] = (st["recent"] + [sorted(words(text))[:80]])[-100:]
+                break
+    for _ in range(cfg.get("новостей_с_сайтов_за_раз", 0) if turn != "музыка" else 0):
+        if stop or st["count"] >= cfg["максимум_постов_в_день"]:
+            break
+        w = world_news(st, cfg, now)
+        if not w:
+            break
+        queue.append(w)
+        st["count"] += 1
+    tracks = []
+    for ch, start in (cfg["музыка"].items() if turn != "новости" else []):
+        if tracks or stop or st["count"] >= cfg["максимум_постов_в_день"]:
+            break
+        try:
+            ids_ = songs(ch, start, st, cfg.get("музыка_не_старше_часов", 24), now)
+        except Exception as e:
+            print(f"{ch}: не открылся ({type(e).__name__})")
+            continue
+        if ids_:
+            tracks.append({"channel": ch, "kind": "музыка", "ids": ids_})
+            st["count"] += 1
+    # чередуем: новость, песня, новость, песня...
+    if turn != "всё" and not stop:
+        st["сейчас"] = "музыка" if turn == "новости" else "новости"
+    mixed = [q for q in queue if q["kind"] == "утро"]
+    queue = [q for q in queue if q["kind"] != "утро"]
+    while queue or tracks:
+        mixed += queue[:1] + tracks[:1]
+        queue, tracks = queue[1:], tracks[1:]
+    queue = mixed
+    save("state.json", st)
+    if queue:
+        save("pending.json", queue)
+        print("Выбрано:", ", ".join(f"{p.get('channel', 'утро')}/{p.get('id', '')}" for p in queue))
+    else:
+        print("Публиковать нечего" + (f": {stop}" if stop else ""))
+
+
+# ---------- отправка ----------
+class Refused(Exception):
+    pass
+
+
+def api(method, files=None, **kw):
+    if files:  # отправка файлов
+        mark = "----" + os.urandom(12).hex()
+        body = b""
+        for k, v in kw.items():
+            body += f'--{mark}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        for k, (name, data) in files.items():
+            body += f'--{mark}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode() + data + b"\r\n"
+        body, kind = body + f"--{mark}--\r\n".encode(), f"multipart/form-data; boundary={mark}"
+    else:
+        body, kind = json.dumps(kw).encode(), "application/json"
+    r = urllib.request.Request(f"https://api.telegram.org/bot{os.environ['BOT_TOKEN'].strip()}/{method}", body, {"Content-Type": kind})
+    try:
+        with urllib.request.urlopen(r, timeout=180) as f:
+            return json.load(f)["result"]
+    except urllib.error.HTTPError as e:  # Telegram точно отказал, поста в чате нет
+        try:
+            d = json.load(e).get("description", "")
+        except Exception:
+            d = ""
+        raise Refused(f"{e.code} {d}") from None
+
+
+def download(u):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=120) as f:
+            data = f.read(49_000_000)
+    except Exception as e:
+        raise Refused(f"файл не скачался ({type(e).__name__})") from None
+    if len(data) >= 49_000_000:
+        raise Refused("файл больше 49 МБ")
+    return data
+
+
+def upload(method, items, chat, cap):
+    files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}", download(u)) for i, (k, u) in enumerate(items)}
+    if method == "sendMediaGroup":
+        media = [{"type": k, "media": f"attach://f{i}", **({"caption": cap} if not i else {})} for i, (k, u) in enumerate(items)]
+        return api(method, files, chat_id=chat, media=json.dumps(media, ensure_ascii=False))
+    return api(method, {items[0][0]: files["f0"]}, chat_id=chat, caption=cap)
+
+
+def send():
+    queue = load("pending.json")
+    if not queue:
+        return
+    os.remove(P("pending.json"))
+    ok = 0
+    for i, p in enumerate(queue):
+        if i:
+            time.sleep(1.5)
+        ok += send_one(p)
+    if not ok:
+        sys.exit("Ничего не опубликовано, см. причину выше")
+
+
+def send_song(p):
+    """Telegram сам берёт песню по ссылке на пост. Если в посте не песня, пробуем следующий."""
+    chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
+    for i in p["ids"]:
+        try:
+            m = api("sendAudio", chat_id=chat, audio=f"https://t.me/{p['channel']}/{i}")
+        except Refused as e:
+            print(f"{p['channel']}/{i}: не песня ({e})")
+            continue
+        except Exception as e:
+            print("Связь прервалась, не повторяю:", type(e).__name__)
+            return 0
+        a = m.get("audio") or {}
+        label = " ".join(str(a.get(k) or "") for k in ("title", "performer", "file_name"))
+        if not a or TAG.search(label) or p["channel"] in low(label):  # имя канала внутри файла
+            print(f"{p['channel']}/{i}: видно источник, убираю")
+            api("deleteMessage", chat_id=chat, message_id=m["message_id"])
+            continue
+        print("Опубликована песня:", a.get("performer"), "-", a.get("title"))
+        return 1
+    return 0
+
+
+def send_one(p):
+    if p["kind"] == "утро":
+        chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
+        try:
+            upload("sendPhoto", [("photo", p["photo"])], chat, p["text"])
+        except Refused as e:
+            print("Фото не ушло:", e)
+            try:
+                api("sendMessage", chat_id=chat, text=p["text"])
+            except Exception as e:
+                print("Доброе утро не ушло:", e)
+                return 0
+        except Exception as e:
+            print("Связь прервалась, не повторяю:", type(e).__name__)
+            return 0
+        print("Опубликовано: доброе утро")
+        return 1
+    if p["kind"] == "музыка":
+        return send_song(p)
+    chat, text = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip(), p["text"]
+    say = lambda: api("sendMessage", chat_id=chat, text=cut(text, 4096), link_preview_options={"is_disabled": True})
+    cap = cut(text, 1024)
+    ways = []
+    items = [("video", u) for u in p["videos"]] + [("photo", u) for u in p["photos"]]
+    if len(items) > 1:
+        ways.append(lambda: upload("sendMediaGroup", items[:10], chat, cap))
+    if items:
+        ways.append(lambda: upload("sendVideo" if items[0][0] == "video" else "sendPhoto", items[:1], chat, cap))
+    if p["audio"]:
+        ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap))
+    else:
+        ways.append(say)
+    for w in ways:
+        try:
+            w()
+            print("Опубликовано:", p["channel"])
+            return 1
+        except Refused as e:
+            print("Telegram отказал:", e)
+        except Exception as e:  # ответа нет: пост мог уйти, поэтому не повторяем
+            print("Связь прервалась, не повторяю:", type(e).__name__)
+            return 0
+    return 0
+
+
+def ids():
+    seen = {}
+    for u in api("getUpdates", allowed_updates=["message", "channel_post", "my_chat_member"]):
+        for v in u.values():
+            if isinstance(v, dict) and "chat" in v:
+                seen[v["chat"]["id"]] = v["chat"].get("title") or "личка"
+    print("\n".join(f"{i}  {n}" for i, n in seen.items()) or "Пока ничего. Напишите в группе с ботом: /start")
+
+
+def check():
+    cfg, now = load("config.json"), dt.datetime.now(dt.timezone.utc)
+    for ch in cfg["новости"]:
+        posts = fetch(ch)
+        print(f"\n######## {ch}: постов {len(posts)}")
+        for p in posts[-8:]:
+            t, why = suitable(p, "новости", {"recent": []}, cfg, now)
+            print(f"\n--- {p['id']} фото {len(p['photos'])} видео {len(p['videos'])} {why}\n{t or ''}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
+    {"check": check, "pick": pick, "now": lambda: pick(True), "send": send, "id": ids}[cmd]()

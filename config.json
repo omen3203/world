@@ -1,0 +1,52 @@
+{
+  "куда_публиковать": "@mirrortalk88",
+  "по_очереди": false,
+  "новости": [],
+  "сайты": {
+    "New York Times": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",
+    "BBC": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "Al Jazeera": "https://www.aljazeera.com/xml/rss/all.xml",
+    "Deutsche Welle": "https://rss.dw.com/rdf/rss-en-world"
+  },
+  "новостей_с_сайтов_за_раз": 2,
+  "музыка": {},
+  "максимум_постов_в_день": 60,
+  "тихие_часы": [
+    0,
+    7
+  ],
+  "часовой_пояс": "Europe/Kyiv",
+  "новости_не_старше_часов": 12,
+  "музыка_не_старше_часов": 72,
+  "пропускать_посты_со_словами": [
+    "sponsored",
+    "advertisement",
+    "promo code",
+    "casino",
+    "betting",
+    "horoscope",
+    "quiz",
+    "deal of the day",
+    "shop now",
+    "реквізити",
+    "реквизиты",
+    "номер картки",
+    "номер карты",
+    "монобанк",
+    "monobank",
+    "privat24",
+    "приват24",
+    "донат",
+    "donate",
+    "збір на",
+    "на збір",
+    "збір для",
+    "ціль збору",
+    "реклама",
+    "співпраця",
+    "по вопросам рекламы",
+    "для реклами"
+  ],
+  "вырезать_строки_со_словами": [],
+  "вырезать_фразы": []
+}
