@@ -312,7 +312,7 @@ def pick(force=False):
     if os.path.exists(P("pending.json")):
         os.remove(P("pending.json"))
     if st["day"] != str(here.date()):
-        st["day"], st["count"] = str(here.date()), 0
+        st["day"], st["count"], st["digest"] = str(here.date()), 0, []
     a, b = cfg["тихие_часы"] or (0, 0)
     quiet = a <= here.hour < b if a <= b else here.hour >= a or here.hour < b
     stop = "тихие часы" if quiet and not force else "дневной лимит" if st["count"] >= cfg["максимум_постов_в_день"] else ""
@@ -356,6 +356,7 @@ def pick(force=False):
                 st["count"] += 1
                 if kind == "новости":
                     st["recent"] = (st["recent"] + [sorted(words(text))[:80]])[-100:]
+                    st["digest"] = (st.get("digest", []) + [text.strip().split("\n", 1)[0][:120]])[-30:]
                 break
     for _ in range(cfg.get("новостей_с_сайтов_за_раз", 0) if turn != "музыка" else 0):
         if stop or st["count"] >= cfg["максимум_постов_в_день"]:
@@ -433,13 +434,18 @@ def download(u):
     return data
 
 
-def upload(method, items, chat, cap, pm=None):
+def upload(method, items, chat, cap, pm=None, kb=None):
     files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}", download(u)) for i, (k, u) in enumerate(items)}
-    if method == "sendMediaGroup":
+    if method == "sendMediaGroup":  # у альбома кнопок не бывает
         first = {"caption": cap, **({"parse_mode": pm} if pm else {})}
         media = [{"type": k, "media": f"attach://f{i}", **(first if not i else {})} for i, (k, u) in enumerate(items)]
         return api(method, files, chat_id=chat, media=json.dumps(media, ensure_ascii=False))
-    return api(method, {items[0][0]: files["f0"]}, chat_id=chat, caption=cap, **({"parse_mode": pm} if pm else {}))
+    extra = {}
+    if pm:
+        extra["parse_mode"] = pm
+    if kb:
+        extra["reply_markup"] = json.dumps(kb, ensure_ascii=False)
+    return api(method, {items[0][0]: files["f0"]}, chat_id=chat, caption=cap, **extra)
 
 
 def footer():
@@ -452,6 +458,18 @@ def footer():
 def tagged(text, limit):
     body = cut(text or "", limit - 20)
     return html.escape(body, quote=False) + footer()
+
+
+def markup():
+    """Кнопки «Подписаться» и «Поделиться» под постом (только для публичного @-канала)."""
+    c = str(load("config.json")["куда_публиковать"]).strip()
+    if not c.startswith("@"):
+        return None
+    name = c[1:]
+    return {"inline_keyboard": [[
+        {"text": "📣 Подписаться", "url": "https://t.me/%s" % name},
+        {"text": "🔗 Поделиться", "url": "https://t.me/share/url?url=https://t.me/%s" % name},
+    ]]}
 
 
 def send():
@@ -511,16 +529,17 @@ def send_one(p):
     if p["kind"] == "музыка":
         return send_song(p)
     chat, text = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip(), p["text"]
-    say = lambda: api("sendMessage", chat_id=chat, text=tagged(text, 4096), parse_mode="HTML", link_preview_options={"is_disabled": True})
+    kb = markup()
+    say = lambda: api("sendMessage", chat_id=chat, text=tagged(text, 4096), parse_mode="HTML", link_preview_options={"is_disabled": True}, reply_markup=kb)
     cap = tagged(text, 1024)
     ways = []
     items = [("video", u) for u in p["videos"]] + [("photo", u) for u in p["photos"]]
     if len(items) > 1:
         ways.append(lambda: upload("sendMediaGroup", items[:10], chat, cap, "HTML"))
     if items:
-        ways.append(lambda: upload("sendVideo" if items[0][0] == "video" else "sendPhoto", items[:1], chat, cap, "HTML"))
+        ways.append(lambda: upload("sendVideo" if items[0][0] == "video" else "sendPhoto", items[:1], chat, cap, "HTML", kb))
     if p["audio"]:
-        ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap, parse_mode="HTML"))
+        ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap, parse_mode="HTML", reply_markup=kb))
     else:
         ways.append(say)
     for w in ways:
@@ -555,6 +574,62 @@ def check():
             print(f"\n--- {p['id']} фото {len(p['photos'])} видео {len(p['videos'])} {why}\n{t or ''}")
 
 
+def digest():
+    """Вечерние итоги дня: заголовки опубликованных за день новостей одним постом."""
+    st = load("state.json") or {}
+    items = st.get("digest", [])
+    if not items:
+        print("Дайджест пуст — за день новостей не было")
+        return
+    chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
+    body = "\n\n".join("▪️ " + html.escape(h, quote=False) for h in items[-10:])
+    text = "🗞 <b>Главное за день</b>\n\n" + body + footer()
+    api("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+        link_preview_options={"is_disabled": True}, reply_markup=markup())
+    st["digest"] = []
+    save("state.json", st)
+    print("Дайджест опубликован, заголовков:", len(items))
+
+
+QUOTES = [
+    "Делай что можешь, с тем что есть, там где ты есть.",
+    "Дорогу осилит идущий.",
+    "Не бойся медленно идти — бойся стоять на месте.",
+    "Великие дела начинаются с маленького шага.",
+    "Кто хочет — ищет возможности, кто не хочет — ищет причины.",
+    "Самое тёмное время — перед рассветом.",
+    "Терпение и труд всё перетрут.",
+    "Жизнь — это то, что с нами происходит, пока мы строим планы.",
+    "Умён не тот, кто не ошибается, а тот, кто умеет исправлять ошибки.",
+    "Падать не стыдно — стыдно не подниматься.",
+    "Будущее принадлежит тем, кто верит в красоту своей мечты.",
+    "Счастье не в том, чтобы иметь много, а в том, чтобы радоваться малому.",
+    "Начни там, где стоишь. Используй то, что имеешь. Делай то, что можешь.",
+    "Сильные люди не те, кто не падает, а те, кто встаёт снова.",
+    "Каждый день — новый шанс всё изменить.",
+    "Не откладывай на завтра то, что можно сделать сегодня.",
+    "Лучшее время посадить дерево было 20 лет назад. Второе лучшее — сегодня.",
+    "Спокойствие — это сила.",
+    "Доброе слово и кошке приятно.",
+    "Делай добро и бросай его в воду.",
+    "Мечты не работают, пока не работаешь ты.",
+    "Маленькими шагами — к большой цели.",
+    "Верь в себя, даже когда никто не верит.",
+    "Всё, что ни делается, — к лучшему.",
+]
+
+
+def quote():
+    """Цитата дня."""
+    chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
+    q = random.choice(QUOTES)
+    text = "💬 <b>Цитата дня</b>\n\n<i>" + html.escape(q, quote=False) + "</i>" + footer()
+    api("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+        link_preview_options={"is_disabled": True}, reply_markup=markup())
+    print("Цитата опубликована")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
-    {"check": check, "pick": pick, "now": lambda: pick(True), "send": send, "id": ids}[cmd]()
+    {"check": check, "pick": pick, "now": lambda: pick(True), "send": send, "id": ids,
+     "digest": digest, "quote": quote}[cmd]()
