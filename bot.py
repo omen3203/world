@@ -436,7 +436,7 @@ def download(u):
 
 def upload(method, items, chat, cap, pm=None, kb=None):
     files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}",
-                       download(u) if k == "video" else watermark(download(u)))
+                       watermark_video(download(u)) if k == "video" else watermark(download(u)))
              for i, (k, u) in enumerate(items)}
     if method == "sendMediaGroup":  # у альбома кнопок не бывает
         first = {"caption": cap, **({"parse_mode": pm} if pm else {})}
@@ -492,6 +492,37 @@ def watermark(data):
     except Exception as e:
         print("водяной знак не наложился:", type(e).__name__)
         return data
+
+
+def watermark_video(data):
+    """Накладывает логотип на видео через ffmpeg. Очень большие ролики не трогаем, чтобы не тормозить."""
+    if len(data) > 25_000_000:
+        return data
+    import subprocess, tempfile
+    inp = out = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(data)
+            inp = f.name
+        out = inp + ".wm.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", inp, "-i", P("mark.png"),
+             "-filter_complex",
+             "[1][0]scale2ref=w=main_w*0.16:h=main_w*0.16[wm][vid];[vid][wm]overlay=W-w-W*0.03:H-h-H*0.03",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "copy", "-movflags", "+faststart", out],
+            check=True, capture_output=True, timeout=300)
+        with open(out, "rb") as f:
+            return f.read()
+    except Exception as e:
+        print("знак на видео не встал:", type(e).__name__)
+        return data
+    finally:
+        for p in (inp, out):
+            try:
+                if p:
+                    os.remove(p)
+            except Exception:
+                pass
 
 
 def logo_card(chat, cap, kb):
