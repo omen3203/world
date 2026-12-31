@@ -34,6 +34,9 @@ jobs:
           git add state.json
           git diff --cached --quiet || git commit -qm "state"
           git push -q
+      - name: Логотип (Pillow)
+        if: inputs.what != 'id'
+        run: python3 -m pip install --quiet pillow
       - name: Опубликовать
         if: inputs.what != 'id'
         env:
