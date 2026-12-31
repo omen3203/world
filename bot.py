@@ -433,12 +433,25 @@ def download(u):
     return data
 
 
-def upload(method, items, chat, cap):
+def upload(method, items, chat, cap, pm=None):
     files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}", download(u)) for i, (k, u) in enumerate(items)}
     if method == "sendMediaGroup":
-        media = [{"type": k, "media": f"attach://f{i}", **({"caption": cap} if not i else {})} for i, (k, u) in enumerate(items)]
+        first = {"caption": cap, **({"parse_mode": pm} if pm else {})}
+        media = [{"type": k, "media": f"attach://f{i}", **(first if not i else {})} for i, (k, u) in enumerate(items)]
         return api(method, files, chat_id=chat, media=json.dumps(media, ensure_ascii=False))
-    return api(method, {items[0][0]: files["f0"]}, chat_id=chat, caption=cap)
+    return api(method, {items[0][0]: files["f0"]}, chat_id=chat, caption=cap, **({"parse_mode": pm} if pm else {}))
+
+
+def footer():
+    c = str(load("config.json")["куда_публиковать"]).strip()
+    if c.startswith("@"):
+        return '\n\n<a href="https://t.me/%s">Mirror Talk News</a>' % c[1:]
+    return "\n\nMirror Talk News"
+
+
+def tagged(text, limit):
+    body = cut(text or "", limit - 20)
+    return html.escape(body, quote=False) + footer()
 
 
 def send():
@@ -498,16 +511,16 @@ def send_one(p):
     if p["kind"] == "музыка":
         return send_song(p)
     chat, text = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip(), p["text"]
-    say = lambda: api("sendMessage", chat_id=chat, text=cut(text, 4096), link_preview_options={"is_disabled": True})
-    cap = cut(text, 1024)
+    say = lambda: api("sendMessage", chat_id=chat, text=tagged(text, 4096), parse_mode="HTML", link_preview_options={"is_disabled": True})
+    cap = tagged(text, 1024)
     ways = []
     items = [("video", u) for u in p["videos"]] + [("photo", u) for u in p["photos"]]
     if len(items) > 1:
-        ways.append(lambda: upload("sendMediaGroup", items[:10], chat, cap))
+        ways.append(lambda: upload("sendMediaGroup", items[:10], chat, cap, "HTML"))
     if items:
-        ways.append(lambda: upload("sendVideo" if items[0][0] == "video" else "sendPhoto", items[:1], chat, cap))
+        ways.append(lambda: upload("sendVideo" if items[0][0] == "video" else "sendPhoto", items[:1], chat, cap, "HTML"))
     if p["audio"]:
-        ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap))
+        ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap, parse_mode="HTML"))
     else:
         ways.append(say)
     for w in ways:
