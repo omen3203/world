@@ -326,7 +326,7 @@ def pick(force=False):
         months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
         text = (f"☀️ Доброе утро!\nСегодня {days[here.weekday()]}, {here.day} {months[here.month - 1]}.\n\n"
                 + m["пожелания"][n % len(m["пожелания"])])
-        queue.append({"kind": "утро", "text": text, "photo": f"https://picsum.photos/id/{m['фото'][n % len(m['фото'])]}/1280/853"})
+        queue.append({"kind": "утро", "text": text})
         st["утро"] = str(here.date())
     for kind in ("новости",):
         for ch in [c.strip().lstrip("@").split("/")[-1].lower() for c in cfg.get(kind, [])]:
@@ -435,7 +435,9 @@ def download(u):
 
 
 def upload(method, items, chat, cap, pm=None, kb=None):
-    files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}", download(u)) for i, (k, u) in enumerate(items)}
+    files = {f"f{i}": (f"{i}.{'mp4' if k == 'video' else 'jpg'}",
+                       download(u) if k == "video" else watermark(download(u)))
+             for i, (k, u) in enumerate(items)}
     if method == "sendMediaGroup":  # у альбома кнопок не бывает
         first = {"caption": cap, **({"parse_mode": pm} if pm else {})}
         media = [{"type": k, "media": f"attach://f{i}", **(first if not i else {})} for i, (k, u) in enumerate(items)]
@@ -470,6 +472,35 @@ def markup():
         {"text": "📣 Подписаться", "url": "https://t.me/%s" % name},
         {"text": "🔗 Поделиться", "url": "https://t.me/share/url?url=https://t.me/%s" % name},
     ]]}
+
+
+def watermark(data):
+    """Впечатывает круглый логотип канала в правый нижний угол фото. Если не вышло — отдаёт фото как было."""
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        mk = Image.open(P("mark.png")).convert("RGBA")
+        w = max(40, int(im.width * 0.16))
+        mk = mk.resize((w, w))
+        mk.putalpha(mk.split()[3].point(lambda p: int(p * 0.82)))
+        m = int(im.width * 0.025)
+        im.paste(mk, (im.width - w - m, im.height - w - m), mk)
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=88)
+        return out.getvalue()
+    except Exception as e:
+        print("водяной знак не наложился:", type(e).__name__)
+        return data
+
+
+def logo_card(chat, cap, kb):
+    """Шлёт логотип канала картинкой с подписью — для постов без фото и для «Доброе утро»."""
+    extra = {"parse_mode": "HTML"}
+    if kb:
+        extra["reply_markup"] = json.dumps(kb, ensure_ascii=False)
+    with open(P("logo.jpg"), "rb") as f:
+        return api("sendPhoto", {"photo": ("logo.jpg", f.read())}, chat_id=chat, caption=cap, **extra)
 
 
 def send():
@@ -513,11 +544,11 @@ def send_one(p):
     if p["kind"] == "утро":
         chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
         try:
-            upload("sendPhoto", [("photo", p["photo"])], chat, p["text"])
+            logo_card(chat, tagged(p["text"], 1024), markup())
         except Refused as e:
             print("Фото не ушло:", e)
             try:
-                api("sendMessage", chat_id=chat, text=p["text"])
+                api("sendMessage", chat_id=chat, text=tagged(p["text"], 4096), parse_mode="HTML", reply_markup=markup())
             except Exception as e:
                 print("Доброе утро не ушло:", e)
                 return 0
@@ -541,6 +572,8 @@ def send_one(p):
     if p["audio"]:
         ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap, parse_mode="HTML", reply_markup=kb))
     else:
+        if not items and len(text or "") <= 950:  # без фото — ставим логотип канала картинкой
+            ways.append(lambda: logo_card(chat, cap, kb))
         ways.append(say)
     for w in ways:
         try:
