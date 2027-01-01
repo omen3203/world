@@ -484,7 +484,7 @@ def watermark(data):
         w = max(40, int(im.width * 0.16))
         mk = mk.resize((w, w))
         mk.putalpha(mk.split()[3].point(lambda p: int(p * 0.82)))
-        m = int(im.width * 0.025)
+        m = int(im.width * 0.015)
         im.paste(mk, (im.width - w - m, im.height - w - m), mk)
         out = io.BytesIO()
         im.save(out, "JPEG", quality=88)
@@ -603,7 +603,7 @@ def send_one(p):
     if p["audio"]:
         ways.append(lambda: api("copyMessage", chat_id=chat, from_chat_id="@" + p["channel"], message_id=p["id"], caption=cap, parse_mode="HTML", reply_markup=kb))
     else:
-        if not items and len(text or "") <= 950:  # без фото — ставим логотип канала картинкой
+        if not items and len(text or "") <= 1000:  # без фото — ставим логотип канала картинкой
             ways.append(lambda: logo_card(chat, cap, kb))
         ways.append(say)
     for w in ways:
@@ -693,7 +693,19 @@ def quote():
     print("Цитата опубликована")
 
 
+def greet():
+    """Новогоднее поздравление подписчикам — логотипом канала, с подписью и кнопками."""
+    chat = (os.environ.get("CHAT_ID") or str(load("config.json")["куда_публиковать"])).strip()
+    text = ("🎄 <b>С Новым 2027 годом!</b> 🎄\n\n"
+            "Дорогие подписчики, спасибо, что вы с нами! 🤍\n\n"
+            "Пусть новый год принесёт мир, здоровье и только добрые новости. "
+            "Пусть сбудется всё, что загадаете под бой курантов. ✨\n\n"
+            "🥂 С праздником!")
+    logo_card(chat, text + footer(), markup())
+    print("Поздравление опубликовано")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     {"check": check, "pick": pick, "now": lambda: pick(True), "send": send, "id": ids,
-     "digest": digest, "quote": quote}[cmd]()
+     "digest": digest, "quote": quote, "greet": greet}[cmd]()
